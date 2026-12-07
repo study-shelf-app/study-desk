@@ -77,10 +77,28 @@ import {
   type CardRun,
   type QuizRun,
 } from "./studyRuns";
+import { learningTags, suggestedLearningGroup, type LearningGroup } from "./learningGroups";
+function MaterialTags({ record }: { record: Entity }) {
+  return <div className="material-tags" aria-label="教材のタグ">{learningTags(record).map(tag=><span className="badge" key={tag}>{tag}</span>)}</div>;
+}
+function LearningGroupField({ value, onChange }: { value: Partial<Entity>; onChange:(group:LearningGroup)=>void }) {
+  return <Field title="学習区分"><select value={value.learningGroup || suggestedLearningGroup(value as Entity)} onChange={e=>onChange(e.target.value as LearningGroup)}><option value="memory">暗記</option><option value="judgment">正誤</option></select></Field>;
+}
+function QuestionBrowseFace({ question }: { question: Question }) {
+  const [open,setOpen]=useState(false);
+  const id=useId();
+  return <><button className="card-face" type="button" aria-expanded={open} aria-controls={id} aria-label={`${open?"解答を閉じる":"解答を見る"}：${question.question}`} onClick={()=>setOpen(!open)}><span className="card-face-label">問題</span><span className="card-question">{question.question}</span><span className="muted">{open?"タップして解答を閉じる":"タップして解答を見る"}</span></button><p className="muted">選択肢：{question.choices.join(" / ")}</p>{open&&<div id={id} className="card-answer"><p>正解：{question.answer}</p><SafeMarkdown>{question.explanation}</SafeMarkdown><small className="muted">閲覧のみ。小テストで回答すると正誤を記録します。</small></div>}</>;
+}
 type Props = {
   entities: Entity[];
   onError: (e: unknown) => void;
   onBulk?: () => void;
+  embedded?: boolean;
+  recordsOnly?: boolean;
+  initialLearningGroup?: LearningGroup;
+  initialScope?: { targetId: string; subjectId: string };
+  onActivityChange?: (active: boolean) => void;
+  onRestoreGroup?: (items: Entity[]) => void;
 };
 const active = (entities: Entity[], kind: string) =>
   entities.filter((e) => e.kind === kind && !e.deletedAt);
@@ -1208,7 +1226,7 @@ function CardFace({
   );
 }
 
-export function CardsView({ entities, onError, onBulk }: Props) {
+export function CardsView({ entities, onError, onBulk, embedded = false, initialLearningGroup, initialScope, onActivityChange, onRestoreGroup }: Props) {
   const cards = asCards(entities);
   const prefs = useLiveQuery(() => db.settings.get("preferences"));
   const allCards = useLiveQuery(
@@ -1291,7 +1309,7 @@ export function CardsView({ entities, onError, onBulk }: Props) {
     )
       setSubject("");
   }, [exam, subject, entities]);
-  const filtered = scopedCards(cards, entities, exam, subject).filter(
+  const filtered = scopedCards(cards, entities, embedded ? "" : exam, embedded ? "" : subject).filter(
     (c) =>
       (typeFilter === "all" || (c.cardType || "qa") === typeFilter) &&
       (c.question + c.answer + c.tags.join(" "))
@@ -1302,14 +1320,19 @@ export function CardsView({ entities, onError, onBulk }: Props) {
     browseIndex,
     Math.max(0, filtered.length - 1),
   );
+  const reviewSubject = session ? session.subject : embedded ? initialScope?.subjectId || "" : subject;
   const available = reviewQueue(
     filtered,
     mode,
     prefs?.dailyNewLimit ?? 20,
-    subject === UNCLASSIFIED ? "" : subject,
+    reviewSubject === UNCLASSIFIED ? "" : reviewSubject,
     new Date(),
     allCards.length ? allCards : cards,
   );
+  useEffect(() => {
+    onActivityChange?.(!!session || !!draft || busy);
+    return () => onActivityChange?.(false);
+  }, [session, draft, busy, onActivityChange]);
   const current = session?.cards[index];
   const visibleSubjects = subjects.filter((s) => !exam || s.targetId === exam);
   const scopeTabs = [
@@ -1332,9 +1355,9 @@ export function CardsView({ entities, onError, onBulk }: Props) {
     },
   ];
   const subjectTitle =
-    subject === UNCLASSIFIED
+    reviewSubject === UNCLASSIFIED
       ? "未分類"
-      : subjects.find((s) => s.id === subject)?.title || "すべての科目";
+      : subjects.find((s) => s.id === reviewSubject)?.title || "すべての科目";
   const layoutButtons = (
     <div
       className="card-display-switch"
@@ -1396,6 +1419,7 @@ export function CardsView({ entities, onError, onBulk }: Props) {
   };
   const openRun = (next: CardRun) => {
     activeSession.current = next.id;
+    onRestoreGroup?.(next.cards);
     setSession(next);
     setIndex(next.index);
     setDisplay(next.display);
@@ -1413,16 +1437,22 @@ export function CardsView({ entities, onError, onBulk }: Props) {
     });
   };
   const save = async () => {
+    if (lock.current) return;
     if (!draft?.question?.trim() || !draft.answer?.trim()) {
       setStatus("問題と解答を入力してください");
       return;
     }
+    lock.current = true;
+    setBusy(true);
     try {
-      await saveEntity(draft as any, draft.version);
+      await saveEntity({ ...draft, tags: learningTags(draft as Entity) } as any, draft.version);
       closeEditor();
       setStatus("カードを保存しました");
     } catch (e) {
       onError(e);
+    } finally {
+      lock.current = false;
+      setBusy(false);
     }
   };
   const previewClassification = () => {
@@ -1551,19 +1581,21 @@ export function CardsView({ entities, onError, onBulk }: Props) {
   return (
     <div className="stack cards-view">
       <div className="row spread">
-        <h2>暗記カード</h2>
+        {embedded ? <h3>問題・解答</h3> : <h2>暗記カード</h2>}
         <button
           className="primary"
+          disabled={busy}
           data-focus-key="card-new"
           onClick={(e) => {
             editorOrigin.capture(e.currentTarget);
             const chosenSubject = subjects.find((s) => s.id === subject);
             setDraft({
               ...blankCard(),
+              learningGroup: initialLearningGroup,
               targetId:
-                chosenSubject?.targetId ||
+                initialScope?.targetId || chosenSubject?.targetId ||
                 (targets.some((t) => t.id === exam) ? exam : ""),
-              subjectId: chosenSubject?.id || "",
+              subjectId: initialScope?.subjectId || chosenSubject?.id || "",
             });
             setStatus("");
             showEditor();
@@ -1573,6 +1605,7 @@ export function CardsView({ entities, onError, onBulk }: Props) {
           カード作成
         </button>
       </div>
+      <div hidden={embedded}>
       <Field title="試験・学習対象">
         <select
           value={exam}
@@ -1659,6 +1692,8 @@ export function CardsView({ entities, onError, onBulk }: Props) {
           まとめて分類
         </button>
       </details>
+      </div>
+      <div hidden={embedded && !cards.length && !pendingRun}>
       {layoutButtons}
       <div
         className="card-review-controls view-focus"
@@ -1702,7 +1737,7 @@ export function CardsView({ entities, onError, onBulk }: Props) {
             busy ||
             (!pendingRun &&
               (!available.length ||
-                (mode === "subject" && (!subject || subject === UNCLASSIFIED))))
+                (mode === "subject" && (!reviewSubject || reviewSubject === UNCLASSIFIED))))
           }
           onClick={(e) => {
             if (pendingRun) {
@@ -1714,7 +1749,7 @@ export function CardsView({ entities, onError, onBulk }: Props) {
               openRun(
                 await startCardRun(
                   available,
-                  { display, mode, exam, subject },
+                  { display, mode, exam: embedded ? initialScope?.targetId || "" : exam, subject: reviewSubject },
                   batchSize,
                 ),
               );
@@ -1755,6 +1790,7 @@ export function CardsView({ entities, onError, onBulk }: Props) {
       <p className="muted" role="status">
         表示中 {filtered.length}枚 · 復習対象 {available.length}枚
       </p>
+      </div>
       {organizing && (
         <section
           className="panel stack view-focus"
@@ -1868,15 +1904,17 @@ export function CardsView({ entities, onError, onBulk }: Props) {
           role="region"
           aria-label="カード編集画面"
         >
+          <fieldset disabled={busy} className="stack editor-fields">
           <div className="row">
             <h3>{draft.id ? "カード編集" : "新しいカード"}</h3>
-            <button onClick={closeEditor}>閉じる</button>
+            <button disabled={busy} onClick={closeEditor}>閉じる</button>
           </div>
           <Classification
             entities={entities}
             value={draft}
             onChange={(value) => setDraft({ ...draft, ...value })}
           />
+          <LearningGroupField value={draft} onChange={learningGroup=>setDraft({...draft,learningGroup})}/>
           <Field title="問題">
             <textarea
               value={draft.question || ""}
@@ -1926,9 +1964,10 @@ export function CardsView({ entities, onError, onBulk }: Props) {
               />
             </Field>
           </div>
-          <button className="primary" onClick={() => void save()}>
+          <button className="primary" disabled={busy} onClick={() => void save()}>
             カードを保存
           </button>
+          </fieldset>
         </div>
       )}
       {status && (
@@ -1940,9 +1979,10 @@ export function CardsView({ entities, onError, onBulk }: Props) {
         ref={browseRef}
         tabIndex={-1}
         className="stack view-focus"
-        role="tabpanel"
+        role={embedded ? "region" : "tabpanel"}
+        aria-label={embedded ? "問題・解答の一覧" : undefined}
         id={`${scopeId}-panel`}
-        aria-labelledby={`${scopeId}-tab-${scopeTabs.findIndex((t) => t.id === subject)}`}
+        aria-labelledby={embedded ? undefined : `${scopeId}-tab-${scopeTabs.findIndex((t) => t.id === subject)}`}
       >
         {display === "slides" && filtered.length > 0 && (
           <div className="row spread card-slide-navigation">
@@ -1998,6 +2038,7 @@ export function CardsView({ entities, onError, onBulk }: Props) {
                 分類する
               </label>
             )}
+            <MaterialTags record={card}/>
             <CardFace card={card} onError={onError} />
             <details>
               <summary>出典・復習履歴</summary>
@@ -2024,6 +2065,7 @@ export function CardsView({ entities, onError, onBulk }: Props) {
             </details>
             <div className="row">
               <button
+                disabled={busy}
                 data-focus-key={`card-edit:${card.id}`}
                 onClick={(e) => {
                   if (confirmEdit()) {
@@ -2038,6 +2080,7 @@ export function CardsView({ entities, onError, onBulk }: Props) {
               </button>
               <button
                 className="danger"
+                disabled={busy}
                 onClick={async () => {
                   if (window.confirm("カードをゴミ箱に移動しますか？"))
                     try {
@@ -2052,7 +2095,7 @@ export function CardsView({ entities, onError, onBulk }: Props) {
             </div>
           </article>
         ))}
-        {!filtered.length && (
+        {!filtered.length && !embedded && (
           <div className="panel empty">
             <Brain />
             <h3>
@@ -2068,12 +2111,13 @@ export function CardsView({ entities, onError, onBulk }: Props) {
           </div>
         )}
       </section>
-      {onBulk && (
+      {onBulk && !embedded && (
         <button className="secondary" onClick={onBulk}>
           GPT会話からカードを取り込む
         </button>
       )}
       <button
+        hidden={embedded}
         type="button"
         className="secondary"
         aria-expanded={assist}
@@ -2103,7 +2147,7 @@ const blankQuestion = (): Partial<Question> => ({
   subjectId: "",
   unitId: "",
 });
-export function PracticeView({ entities, onError }: Props) {
+export function PracticeView({ entities, onError, embedded = false, recordsOnly = false, initialLearningGroup, initialScope, onActivityChange, onRestoreGroup }: Props) {
   const [practiceSubject, setPracticeSubject] = useState("");
   const [importantOnly, setImportantOnly] = useState(false);
   const questions = (active(entities, "question") as Question[]).filter(
@@ -2138,6 +2182,10 @@ export function PracticeView({ entities, onError }: Props) {
     [],
   );
   const lock = useRef(false);
+  useEffect(() => {
+    onActivityChange?.(!!quiz || !!draft || quizBusy);
+    return () => onActivityChange?.(false);
+  }, [quiz, draft, quizBusy, onActivityChange]);
   const [editorRef, showEditor] = useActionFocus<HTMLDivElement>();
   const editorOrigin = useReturnPoint();
   const quizOrigin = useReturnPoint();
@@ -2174,6 +2222,7 @@ export function PracticeView({ entities, onError }: Props) {
     }
   };
   const saveQuestion = async () => {
+    if (lock.current) return;
     if (
       !draft?.question?.trim() ||
       !draft.answer?.trim() ||
@@ -2186,15 +2235,20 @@ export function PracticeView({ entities, onError }: Props) {
       );
       return;
     }
+    lock.current = true;
+    setQuizBusy(true);
     try {
       await saveEntity(
-        { ...draft, choices: draft.choices?.filter((c) => c.trim()) } as any,
+        { ...draft, tags: learningTags(draft as Entity), choices: draft.choices?.filter((c) => c.trim()) } as any,
         draft.version,
       );
       closeEditor();
       setStatus("問題を保存しました");
     } catch (e) {
       onError(e);
+    } finally {
+      lock.current = false;
+      setQuizBusy(false);
     }
   };
   const quizAction = async (fn: () => Promise<void>) => {
@@ -2235,7 +2289,8 @@ export function PracticeView({ entities, onError }: Props) {
         targetId: q.targetId || "",
         subjectId: q.subjectId || "",
         unitId: q.unitId || "",
-        tags: ["誤答問題"],
+        learningGroup: suggestedLearningGroup(q),
+        tags: [...new Set([...(q.tags || []), "誤答問題"])],
       } as any);
       setStatus("暗記カードに変換しました");
     } catch (e) {
@@ -2302,17 +2357,18 @@ export function PracticeView({ entities, onError }: Props) {
       </div>
     );
   return (
-    <div className="stack">
-      <div className="row">
+    <div className={recordsOnly ? "stack practice-analysis" : "stack"}>
+      <div hidden={recordsOnly} className="row">
         <div>
-          <h2>問題演習</h2>
+          {embedded ? <h3>○×・選択問題</h3> : <h2>問題演習</h2>}
         </div>
         <button
           className="primary"
+          disabled={quizBusy}
           data-focus-key="question-new"
           onClick={(e) => {
             editorOrigin.capture(e.currentTarget);
-            setDraft(blankQuestion());
+            setDraft({ ...blankQuestion(), learningGroup: initialLearningGroup, targetId: initialScope?.targetId || "", subjectId: initialScope?.subjectId || "" });
             showEditor();
           }}
         >
@@ -2320,6 +2376,7 @@ export function PracticeView({ entities, onError }: Props) {
           問題を登録
         </button>
       </div>
+      <details open={!embedded} className="exercise-records"><summary>演習の記録・分析</summary>
       <div className="grid">
         <div className="panel stat">
           <span>解いた問題</span>
@@ -2405,6 +2462,8 @@ export function PracticeView({ entities, onError }: Props) {
           演習結果を記録
         </button>
       </div>
+      </details>
+      <div hidden={recordsOnly}>
       {draft && (
         <div
           className="panel stack view-focus"
@@ -2413,15 +2472,18 @@ export function PracticeView({ entities, onError }: Props) {
           role="region"
           aria-label="問題編集画面"
         >
+          <fieldset disabled={quizBusy} className="stack editor-fields">
           <div className="row">
             <h3>{draft.id ? "問題編集" : "問題を登録"}</h3>
-            <button onClick={closeEditor}>閉じる</button>
+            <button disabled={quizBusy} onClick={closeEditor}>閉じる</button>
           </div>
           <Classification
             entities={entities}
             value={draft}
             onChange={(v) => setDraft({ ...draft, ...v })}
           />
+          <LearningGroupField value={draft} onChange={learningGroup=>setDraft({...draft,learningGroup})}/>
+          <Field title="教材のタグ（カンマ区切り）"><input key={draft.id || "new-question-tags"} defaultValue={(draft.tags || []).join(",")} onBlur={e=>setDraft({...draft,tags:tags(e.target.value)})}/></Field>
           <Field title="問題文">
             <textarea
               value={draft.question || ""}
@@ -2473,11 +2535,13 @@ export function PracticeView({ entities, onError }: Props) {
               ))}
             </select>
           </Field>
-          <button className="primary" onClick={saveQuestion}>
+          <button className="primary" disabled={quizBusy} onClick={saveQuestion}>
             問題を保存
           </button>
+          </fieldset>
         </div>
       )}
+      <div hidden={embedded}>
       <div className="grid">
         <label className="field">
           演習する科目
@@ -2503,6 +2567,7 @@ export function PracticeView({ entities, onError }: Props) {
           />{" "}
           重要問題（重要度4・5）のみ
         </label>
+      </div>
       </div>
       <Field title="1回の出題数">
         <select
@@ -2532,6 +2597,7 @@ export function PracticeView({ entities, onError }: Props) {
                 next = await startQuizRun(questions, quizSize);
                 setStatus("");
               }
+              onRestoreGroup?.(next.questions);
               activeQuiz.current = next.id;
               setQuiz(next);
             });
@@ -2568,16 +2634,19 @@ export function PracticeView({ entities, onError }: Props) {
       {questions.map((q) => (
         <div className="panel stack" key={q.id}>
           <div className="row">
-            <strong>{q.question}</strong>
+            <span className="badge">{q.choices.length === 2 && q.choices.includes("○") && q.choices.includes("×") ? "○×" : "選択式"}</span>
             <span className="badge">誤答 {q.wrongCount}回</span>
           </div>
+          <MaterialTags record={q}/>
+          <QuestionBrowseFace question={q}/>
           <p className="muted">
             {q.cause} · {q.source || "出典未登録"}
           </p>
           <SourceDetails record={q} onError={onError} />
           <div className="row">
-            <button onClick={() => toCard(q)}>カードに変換</button>
+            <button disabled={quizBusy} onClick={() => toCard(q)}>カードに変換</button>
             <button
+              disabled={quizBusy}
               data-focus-key={`question-edit:${q.id}`}
               onClick={(e) => {
                 if (confirmEdit()) {
@@ -2591,6 +2660,7 @@ export function PracticeView({ entities, onError }: Props) {
             </button>
             <button
               className="danger"
+              disabled={quizBusy}
               onClick={async () => {
                 if (window.confirm("この問題をゴミ箱に移動しますか？"))
                   try {
@@ -2605,12 +2675,13 @@ export function PracticeView({ entities, onError }: Props) {
           </div>
         </div>
       ))}
-      {!questions.length && (
+      {!questions.length && !embedded && (
         <div className="panel empty">
           <RotateCcw />
           <p>間違えた問題を保存すると、ここで小テストを作れます。</p>
         </div>
       )}
+      </div>
     </div>
   );
 }

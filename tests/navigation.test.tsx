@@ -890,7 +890,9 @@ describe("card answers, subjects and review layouts", () => {
       release();
       await held;
     });
-    await flush();
+    // The FSRS write and session checkpoint finish in the same transaction.
+    // Wait for the operation to unlock, rather than assuming one 15ms tick is enough.
+    for (let attempt = 0; attempt < 40 && button("復習の続きから再開").disabled; attempt++) await flush();
     expect(host.querySelector('[aria-label="カードの復習"]')).toBeNull();
     expect(((await db.records.get("card-0")) as any).history).toHaveLength(1);
     expect(button("復習の続きから再開").disabled).toBe(false);
