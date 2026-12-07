@@ -20,8 +20,8 @@ export function cardScope(card: Entity, entities: Entity[]) {
   return { target, subject };
 }
 
-export function scopedCards(
-  cards: Flashcard[],
+export function scopedCards<T extends Entity>(
+  cards: T[],
   entities: Entity[],
   targetId: string,
   subjectId: string,

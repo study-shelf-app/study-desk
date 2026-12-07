@@ -247,6 +247,10 @@ export function normalizeEntity(raw: unknown): Entity {
     );
     if (!Number.isInteger(r.wrongCount)) fail("wrongCount");
   }
+  if ((kind === "card" || kind === "question") && raw.learningGroup !== undefined) {
+    if (raw.learningGroup !== "memory" && raw.learningGroup !== "judgment") fail("learningGroup");
+    r.learningGroup = raw.learningGroup;
+  }
   if (kind === "card" || kind === "question" || kind === "note") {
     if (kind === "question") {
       if (raw.importance !== undefined) {

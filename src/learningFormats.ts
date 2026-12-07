@@ -97,6 +97,7 @@ const aliases: Record<string, string[]> = {
   conditions: ["conditions", "適用条件", "条件"],
   answerUnit: ["answerUnit", "単位"],
   cardType: ["cardType", "カード種別"],
+  learningGroup: ["learningGroup", "学習区分"],
   citations: ["citations"],
 };
 function field(row: Row, name: string) {
@@ -124,6 +125,8 @@ function project(row: unknown, defaultKind?: string): Row {
   const result = Object.fromEntries(
     Object.keys(aliases).map((key) => [key, field(row, key)]),
   );
+  if (result.learningGroup === "暗記") result.learningGroup = "memory";
+  if (result.learningGroup === "正誤") result.learningGroup = "judgment";
   if (typeof result.kind === "string") result.kind = result.kind.trim().toLowerCase();
   const kind =
     result.kind !== undefined && result.kind !== "" ? result.kind :

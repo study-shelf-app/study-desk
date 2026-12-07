@@ -132,8 +132,11 @@ export function parseLearningInput(
           learningInputError("sourceUrl", item.sourceUrl, "http または https のURL", "公開URLに直すか項目を省略");
         }
       }
+      if (kind !== "note" && item.learningGroup !== undefined && item.learningGroup !== "memory" && item.learningGroup !== "judgment")
+        learningInputError("learningGroup", item.learningGroup, "memory / judgment", "暗記はmemory、正誤はjudgmentを指定するか省略");
       const common = {
         kind,
+        ...(kind !== "note" && item.learningGroup !== undefined ? { learningGroup: item.learningGroup } : {}),
         importance,
         tags,
         source: string(item.source, "source", source),

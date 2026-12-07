@@ -1,3 +1,4 @@
+import { systemLearningTags } from "./learningGroups";
 import { db, getPreferences, type Conflict } from "./db";
 import {
   type Entity,
@@ -55,6 +56,7 @@ export function entityContentKey(r: Entity, includeScheduling = false) {
     // Provenance/review state must not make the same study content new again.
     const {
       batchId,
+      learningGroup,
       sourceStatus,
       citations,
       sourceUrl,
@@ -66,6 +68,7 @@ export function entityContentKey(r: Entity, includeScheduling = false) {
       cause,
       ...base
     } = domain;
+    if (r.kind !== "note" && Array.isArray(base.tags)) base.tags = base.tags.filter(t => !systemLearningTags.has(String(t))).sort();
     if (base.cardType === "qa") delete base.cardType;
     if (base.answerUnit === "") delete base.answerUnit;
     if (base.conditions === "") delete base.conditions;

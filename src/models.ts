@@ -19,6 +19,7 @@ export interface Base {
 }
 export interface Entity extends Base {
   title?: string;
+  learningGroup?: "memory" | "judgment";
   targetId?: string;
   subjectId?: string;
   unitId?: string;

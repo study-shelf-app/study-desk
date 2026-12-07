@@ -39,7 +39,9 @@ import {
   splitByDay,
 } from "./timer";
 import { generatePlan, applyPlan, type PlanPreview } from "./planner";
-import { NotesView, CardsView, PracticeView } from "./Learning";
+import { NotesView, PracticeView } from "./Learning";
+import { LearningHub } from "./LearningHub";
+import { suggestedLearningGroup, type LearningGroup } from "./learningGroups";
 import { SettingsView } from "./Settings";
 import { ChatGPTPanel } from "./ChatGPTPanel";
 import { BulkStudio } from "./BulkStudio";
@@ -182,6 +184,7 @@ export default function App() {
     [error, setError] = useState(""),
     [online, setOnline] = useState(navigator.onLine);
   const [timerScope, setTimerScope] = useState<TimerScope>();
+  const [learningGroup, setLearningGroup] = useState<LearningGroup>("memory");
   const [pageRef, showPage] = useActionFocus<HTMLElement>();
   const settingsOrigin = useReturnPoint();
   const leaveGuard = useRef<(() => Promise<boolean>) | null>(null);
@@ -195,7 +198,13 @@ export default function App() {
     try {
       if (next !== page && leaveGuard.current && !(await leaveGuard.current())) return;
       setTimerScope(scope);
-      setPageState(next);
+      if (next === "問題演習") setLearningGroup("judgment");
+      if (next === "カード復習") {
+        const pending = await getStudyRun("cards");
+        const pool = pending && !runComplete(pending) ? pending.cards : reviewQueue(asCards(active), "due", prefs.dailyNewLimit, "", new Date(), entities.filter(e => e.kind === "card") as Flashcard[]);
+        setLearningGroup(pool.length ? suggestedLearningGroup(pool[0]) : "memory");
+      }
+      setPageState(next === "問題演習" || next === "カード復習" ? "暗記" : next);
       setSettings(false);
       showPage();
     } finally {
@@ -355,8 +364,7 @@ export default function App() {
             <PlanView entities={active} prefs={prefs} onError={onError} />
           ) : page === "ノート" ? (
             <NotesView entities={active} onError={onError} registerLeave={registerLeave} />
-          ) : page === "問題演習" ? (
-            <PracticeView entities={active} onError={onError} />
+
           ) : page === "GPTに相談" ? (
             <div className="stack">
               <h1>GPTに相談</h1>
@@ -386,7 +394,9 @@ export default function App() {
           ) : page === "参照サイト" ? (
             <ReferenceManager entities={active} onError={onError} />
           ) : (
-            <CardsView
+            <LearningHub
+              initialGroup={learningGroup}
+              onGroupChange={setLearningGroup}
               entities={active}
               onError={onError}
               onBulk={() => setPage("GPTに相談")}
@@ -504,7 +514,7 @@ function Dashboard({
         <button className="primary" onClick={() => onPage("計測")}>
           <Play size={18} />{timer ? "計測に戻る" : "タイマーを開く"}
         </button>
-        <button onClick={() => onPage("暗記")}>
+        <button onClick={() => onPage("カード復習")}>
           <Layers size={18} />{pendingCards && !runComplete(pendingCards) ? "復習の続き" : `カードの復習 ${due}枚`}
         </button>
         <button onClick={() => onPage("問題演習")}>
@@ -527,12 +537,12 @@ function Dashboard({
           onClick={() => { setTab("分析・演習"); showTab(); }}
         >
           <BarChart3 size={16} />
-          分析・演習
+          学習分析
         </button>
       </div>
       <div ref={tabRef} tabIndex={-1} className="view-focus">
       {tab === "分析・演習" ? (
-        <PracticeView entities={entities} onError={onError} />
+        <div className="stack"><h2>演習の記録・分析</h2><PracticeView entities={entities} onError={onError} recordsOnly /></div>
       ) : (
         <>
           <div className="metrics">
@@ -708,7 +718,7 @@ function Dashboard({
                   今日の復習カード <strong>{due}</strong> 枚
                 </p>
               </div>
-              <button onClick={() => onPage("暗記")} className="secondary">
+              <button onClick={() => onPage("カード復習")} className="secondary">
                 復習する
                 <ChevronRight size={16} />
               </button>
@@ -804,6 +814,7 @@ function TimerView({
     ...initialScope,
   });
   const manualForm = useRef<HTMLFormElement>(null);
+  const timerSettings = useRef<HTMLFieldSetElement>(null);
   const manualLock = useRef(false);
   const timerLock = useRef(false);
   const [timerBusy, setTimerBusy] = useState(false);
@@ -931,12 +942,239 @@ function TimerView({
         ),
     [entities, filter],
   );
+  const currentScope = timer || config;
   return (
     <>
       <div className="page-heading">
         <div>
           <h1>学習タイマー</h1>
         </div>
+      </div>
+      {timerMessage && (
+        <p className="notice" role="status">
+          {timerMessage}
+        </p>
+      )}
+      <section className="panel timer-panel timer-quick-panel">
+        <div className="timer-quick-actions">
+          <div className="timer-display" aria-live="off">
+            {String(Math.floor(seconds / 3600)).padStart(2, "0")}
+            <span>:</span>
+            {String(Math.floor(seconds / 60) % 60).padStart(2, "0")}
+            <span>:</span>
+            {String(seconds % 60).padStart(2, "0")}
+          </div>
+          <p className="muted">
+            {timer
+              ? timer.phase === "break"
+                ? "休憩中（学習記録に含めません）"
+                : timer.runningSince !== null
+                  ? "計測中"
+                  : "一時停止中"
+              : "開始待ち"}
+          </p>
+
+          {currentScope.targetId && (
+            <p className="muted timer-scope-label">
+              {titleOf(entities, currentScope.targetId)}
+              {currentScope.subjectId &&
+                ` · ${titleOf(entities, currentScope.subjectId)}`}
+            </p>
+          )}
+          <div className="timer-controls">
+            {!timer ? (
+              <button
+                className="primary"
+                disabled={timerBusy}
+                onClick={() =>
+                  timerAction(async () => {
+                    if (!config.targetId)
+                      throw new Error("学習対象を選んでください");
+                    if (
+                      config.mode !== "stopwatch" &&
+                      (!config.durationMinutes ||
+                        config.durationMinutes < 1 ||
+                        !config.focusMinutes ||
+                        config.focusMinutes < 1 ||
+                        !config.breakMinutes ||
+                        config.breakMinutes < 1)
+                    )
+                      throw new Error("時間は1分以上で入力してください");
+                    await setPreferences({ lastTimer: config });
+                    await startTimer(config);
+                  })
+                }
+              >
+                <Play size={19} />
+                計測を開始
+              </button>
+            ) : (
+              <>
+                <button
+                  className="secondary"
+                  disabled={timerBusy}
+                  onClick={() =>
+                    timerAction(() =>
+                      timer.runningSince !== null
+                        ? pauseTimer(timer.token)
+                        : resumeTimer(timer.token),
+                    )
+                  }
+                >
+                  {timer.runningSince !== null ? (
+                    <Pause size={18} />
+                  ) : (
+                    <Play size={18} />
+                  )}
+                  {timer.runningSince !== null ? "一時停止" : "再開"}
+                </button>
+                <button
+                  className="primary"
+                  disabled={timerBusy}
+                  onClick={() => void timerAction(finish)}
+                >
+                  <Square size={17} />
+                  終了・保存
+                </button>
+                <button
+                  className="secondary timer-cancel"
+                  disabled={timerBusy}
+                  onClick={() =>
+                    void timerAction(async () => {
+                      if (
+                        !confirm(
+                          "今回の計測をキャンセルしますか？学習記録には保存されません。保存済みの記録は変更しません。",
+                        )
+                      )
+                        return;
+                      await cancelTimer(timer.token);
+                      setTimerMessage(
+                        "計測をキャンセルしました。学習記録には保存していません。",
+                      );
+                    })
+                  }
+                >
+                  計測をキャンセル
+                </button>
+              </>
+            )}
+            {!timer && config.mode === "pomodoro" && (
+              <button
+                className="secondary"
+                disabled={timerBusy}
+                onClick={() =>
+                  timerAction(() => startTimer({ ...config, phase: "break" }))
+                }
+              >
+                休憩を計る
+              </button>
+            )}
+          </div>
+
+          {!timer && !config.targetId && (
+            <div className="timer-scope-prompt">
+              <p className="muted">開始する前に学習対象を選んでください。</p>
+              <button
+                type="button"
+                className="secondary"
+                aria-controls="timer-settings"
+                onClick={() => {
+                  timerSettings.current
+                    ?.querySelector<HTMLSelectElement>("select")
+                    ?.focus({ preventScroll: true });
+                  timerSettings.current?.scrollIntoView({ block: "start" });
+                }}
+              >
+                学習対象を選ぶ
+              </button>
+            </div>
+          )}
+        </div>
+        {timer && timer.mode !== "stopwatch" && elapsed >= limit && (
+          <div className="notice">
+            設定時間になりました。終了して保存すると、次のセットを開始できます。
+          </div>
+        )}
+        <small className="muted">
+          計測状態は自動保存されます。画面を閉じても、再起動時に復元します。
+        </small>
+        <div className="tabs">
+          {(["stopwatch", "countdown", "pomodoro"] as const).map((m, i) => (
+            <button
+              key={m}
+              disabled={!!timer}
+              className={config.mode === m ? "active" : ""}
+              onClick={() => setConfig({ ...config, mode: m })}
+            >
+              {["ストップウォッチ", "カウントダウン", "ポモドーロ"][i]}
+            </button>
+          ))}
+        </div>
+        <fieldset
+          id="timer-settings"
+          ref={timerSettings}
+          disabled={!!timer || timerBusy}
+        >
+          <Scope
+            entities={entities}
+            value={config}
+            onChange={(v) => setConfig({ ...config, ...v })}
+          />
+          <div className="grid three">
+            <label className="field">
+              学習方法
+              <select
+                value={config.method}
+                onChange={(e) =>
+                  setConfig({ ...config, method: e.target.value })
+                }
+              >
+                {["テキスト", "問題演習", "復習", "講義", "その他"].map((s) => (
+                  <option key={s}>{s}</option>
+                ))}
+              </select>
+            </label>
+            {config.mode !== "stopwatch" && (
+              <label className="field">
+                {config.mode === "pomodoro" ? "集中" : "設定"}時間（分）
+                <input
+                  type="number"
+                  min="1"
+                  max="720"
+                  value={
+                    config.mode === "pomodoro"
+                      ? config.focusMinutes
+                      : config.durationMinutes
+                  }
+                  onChange={(e) =>
+                    setConfig({
+                      ...config,
+                      [config.mode === "pomodoro"
+                        ? "focusMinutes"
+                        : "durationMinutes"]: +e.target.value,
+                    })
+                  }
+                />
+              </label>
+            )}
+            {config.mode === "pomodoro" && (
+              <label className="field">
+                休憩（分）
+                <input
+                  type="number"
+                  min="1"
+                  max="120"
+                  value={config.breakMinutes}
+                  onChange={(e) =>
+                    setConfig({ ...config, breakMinutes: +e.target.value })
+                  }
+                />
+              </label>
+            )}
+          </div>
+        </fieldset>
+      </section>
+      <div className="row timer-manual-launch">
         <button
           className="secondary"
           type="button"
@@ -1019,193 +1257,6 @@ function TimerView({
           </div>
         </form>
       )}
-      {timerMessage && (
-        <p className="notice" role="status">
-          {timerMessage}
-        </p>
-      )}
-      <section className="panel timer-panel">
-        <div className="tabs">
-          {(["stopwatch", "countdown", "pomodoro"] as const).map((m, i) => (
-            <button
-              key={m}
-              disabled={!!timer}
-              className={config.mode === m ? "active" : ""}
-              onClick={() => setConfig({ ...config, mode: m })}
-            >
-              {["ストップウォッチ", "カウントダウン", "ポモドーロ"][i]}
-            </button>
-          ))}
-        </div>
-        <div className="timer-display" aria-live="off">
-          {String(Math.floor(seconds / 3600)).padStart(2, "0")}
-          <span>:</span>
-          {String(Math.floor(seconds / 60) % 60).padStart(2, "0")}
-          <span>:</span>
-          {String(seconds % 60).padStart(2, "0")}
-        </div>
-        <p className="muted">
-          {timer
-            ? timer.phase === "break"
-              ? "休憩中（学習記録に含めません）"
-              : timer.runningSince !== null
-                ? "計測中"
-                : "一時停止中"
-            : "開始待ち"}
-        </p>
-        {timer && timer.mode !== "stopwatch" && elapsed >= limit && (
-          <div className="notice">
-            設定時間になりました。終了して保存すると、次のセットを開始できます。
-          </div>
-        )}
-        <fieldset disabled={!!timer || timerBusy}>
-          <Scope
-            entities={entities}
-            value={config}
-            onChange={(v) => setConfig({ ...config, ...v })}
-          />
-          <div className="grid three">
-            <label className="field">
-              学習方法
-              <select
-                value={config.method}
-                onChange={(e) =>
-                  setConfig({ ...config, method: e.target.value })
-                }
-              >
-                {["テキスト", "問題演習", "復習", "講義", "その他"].map((s) => (
-                  <option key={s}>{s}</option>
-                ))}
-              </select>
-            </label>
-            {config.mode !== "stopwatch" && (
-              <label className="field">
-                {config.mode === "pomodoro" ? "集中" : "設定"}時間（分）
-                <input
-                  type="number"
-                  min="1"
-                  max="720"
-                  value={
-                    config.mode === "pomodoro"
-                      ? config.focusMinutes
-                      : config.durationMinutes
-                  }
-                  onChange={(e) =>
-                    setConfig({
-                      ...config,
-                      [config.mode === "pomodoro"
-                        ? "focusMinutes"
-                        : "durationMinutes"]: +e.target.value,
-                    })
-                  }
-                />
-              </label>
-            )}
-            {config.mode === "pomodoro" && (
-              <label className="field">
-                休憩（分）
-                <input
-                  type="number"
-                  min="1"
-                  max="120"
-                  value={config.breakMinutes}
-                  onChange={(e) =>
-                    setConfig({ ...config, breakMinutes: +e.target.value })
-                  }
-                />
-              </label>
-            )}
-          </div>
-        </fieldset>
-        <div className="timer-controls">
-          {!timer ? (
-            <button
-              className="primary"
-              disabled={timerBusy}
-              onClick={() =>
-                timerAction(async () => {
-                  if (!config.targetId)
-                    throw new Error("学習対象を選んでください");
-                  if (
-                    config.mode !== "stopwatch" &&
-                    (!config.durationMinutes ||
-                      config.durationMinutes < 1 ||
-                      !config.focusMinutes ||
-                      config.focusMinutes < 1 ||
-                      !config.breakMinutes ||
-                      config.breakMinutes < 1)
-                  )
-                    throw new Error("時間は1分以上で入力してください");
-                  await setPreferences({ lastTimer: config });
-                  await startTimer(config);
-                })
-              }
-            >
-              <Play size={19} />
-              計測を開始
-            </button>
-          ) : (
-            <>
-              <button
-                className="secondary"
-                disabled={timerBusy}
-                onClick={() =>
-                  timerAction(() =>
-                    timer.runningSince !== null
-                      ? pauseTimer(timer.token)
-                      : resumeTimer(timer.token),
-                  )
-                }
-              >
-                {timer.runningSince !== null ? <Pause size={18} /> : <Play size={18} />}
-                {timer.runningSince !== null ? "一時停止" : "再開"}
-              </button>
-              <button
-                className="primary"
-                disabled={timerBusy}
-                onClick={() => void timerAction(finish)}
-              >
-                <Square size={17} />
-                終了・保存
-              </button>
-              <button
-                className="secondary timer-cancel"
-                disabled={timerBusy}
-                onClick={() =>
-                  void timerAction(async () => {
-                    if (
-                      !confirm(
-                        "今回の計測をキャンセルしますか？学習記録には保存されません。保存済みの記録は変更しません。",
-                      )
-                    )
-                      return;
-                    await cancelTimer(timer.token);
-                    setTimerMessage(
-                      "計測をキャンセルしました。学習記録には保存していません。",
-                    );
-                  })
-                }
-              >
-                計測をキャンセル
-              </button>
-            </>
-          )}
-          {!timer && config.mode === "pomodoro" && (
-            <button
-              className="secondary"
-              disabled={timerBusy}
-              onClick={() =>
-                timerAction(() => startTimer({ ...config, phase: "break" }))
-              }
-            >
-              休憩を計る
-            </button>
-          )}
-        </div>
-        <small className="muted">
-          計測状態は自動保存されます。画面を閉じても、再起動時に復元します。
-        </small>
-      </section>
       <StudyHistory
         sessions={sessions}
         entities={entities}
@@ -1249,6 +1300,7 @@ function TimerView({
     </>
   );
 }
+
 function PlanView({
   entities,
   prefs,
